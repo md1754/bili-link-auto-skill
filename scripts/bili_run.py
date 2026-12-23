@@ -665,12 +665,12 @@ def run_full(client: BiliClient, bvid, pnum, run_dir: Path):
 
 
 def decide_full(text: str, explicit_flag: bool = False) -> bool:
-    """代码写死模式判定：只有明确带“认真看/完整看”才进原片模式；“默认看/简单看”强制简单看；单独的“看完”不算。"""
+    """代码写死模式判定：带“认真看/仔细看/完整看”进原片模式；“默认看/简单看”强制简单看；单独的“看完”不算。"""
     if explicit_flag:
         return True
     if "默认看" in text or "简单看" in text:
         return False
-    return bool(re.search(r"认真看|完整看", text))
+    return bool(re.search(r"认真看|仔细看|完整看", text))
 
 
 def main():

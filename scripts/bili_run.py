@@ -285,7 +285,7 @@ def download_concat_mp4(client: BiliClient, bvid, cid, pages_meta, workdir: Path
     return out_mp4, actual, "mp4接口受限，改用DASH音视频合并"
 
 
-def fetch_subtitles(client: BiliClient, bvid, cid):
+def fetch_subtitles(client: BiliClient, bvid, cid, prefer_lang=None):
     candidates = []
     try:
         w = client.get_json("https://api.bilibili.com/x/player/wbi/v2", params={"bvid": bvid, "cid": cid}, signed=True)
@@ -301,13 +301,18 @@ def fetch_subtitles(client: BiliClient, bvid, cid):
         except Exception as e:
             log(f"player/v2 subtitle err: {e}")
 
+    avail_lans = sorted(set(s.get("lan", "") for s in candidates if s.get("lan")))
+    order = [prefer_lang, "zh", "en", "ja"] if prefer_lang in ("zh", "en", "ja") else ["zh", "en", "ja"]
+
     def rank(s):
         lan = s.get("lan", "")
-        if lan in ("zh-CN", "zh", "zh-Hans"):
-            return 0
-        if "zh" in lan:
-            return 1
-        return 2
+        for i, want in enumerate(order):
+            if want and lan == want:
+                return i
+        for i, want in enumerate(order):
+            if want and want in lan:
+                return i + 10
+        return 99
 
     valid = sorted([s for s in candidates if s.get("subtitle_url")], key=rank)
     for s in valid:
@@ -320,10 +325,10 @@ def fetch_subtitles(client: BiliClient, bvid, cid):
             lines = [re.sub(r"\s+", " ", (b.get("content") or "").strip()) for b in body if (b.get("content") or "").strip()]
             txt = "\n".join(lines).strip()
             if len(txt) >= 10:
-                return txt, f"subtitle({s.get('lan', 'zh')})"
+                return txt, f"subtitle({s.get('lan', '')})", avail_lans
         except Exception as e:
             log(f"subtitle download err: {e}")
-    return "", ""
+    return "", "", avail_lans
 
 
 ASR_REPOS = [
@@ -415,6 +420,30 @@ def ensure_asr_env():
     return sherpa_onnx
 
 
+def detect_lang_hint(text: str):
+    low = text.lower()
+    if re.search(r"日语|日文|日本话|\bjapanese\b", low):
+        return "ja"
+    if re.search(r"英语|英文|\benglish\b", low):
+        return "en"
+    if re.search(r"中文|汉语|普通话|\bchinese\b", low):
+        return "zh"
+    return None
+
+
+def classify_text_lang(txt):
+    kana = len(re.findall(r"[\u3040-\u30ff]", txt))
+    han = len(re.findall(r"[\u4e00-\u9fff]", txt))
+    lat = len(re.findall(r"[A-Za-z]", txt))
+    if kana >= 8 and kana * 3 >= han:
+        return "ja"
+    if lat >= 12 and lat > han * 2:
+        return "en"
+    if han >= 4:
+        return "zh"
+    return "other"
+
+
 def transcribe_local(audio_media: Path):
     sherpa_onnx = ensure_asr_env()
     r = subprocess.run(
@@ -436,6 +465,7 @@ def transcribe_local(audio_media: Path):
     t0 = time.time()
     chunk_samples = 25 * 16000
     blocks = []
+    chunk_langs = []
     for start in range(0, len(pcm), chunk_samples):
         seg = pcm[start:start + chunk_samples]
         if len(seg) < 8000:
@@ -450,10 +480,22 @@ def transcribe_local(audio_media: Path):
         if txt:
             sec = int(start / 16000)
             blocks.append(f"[{sec//60:02d}:{sec%60:02d}] {txt}")
+            chunk_langs.append(classify_text_lang(txt))
     decode_s = time.time() - t0
     full_text = "\n".join(blocks).strip()
     clean_chars = len(re.sub(r"\s|\[.*?\]", "", full_text))
     chars_per_min = clean_chars / max(dur_s / 60.0, 0.2)
+
+    langs = [l for l in chunk_langs if l != "other"]
+    if langs:
+        dom = max(set(langs), key=langs.count)
+        dom_share = langs.count(dom) / len(langs)
+    else:
+        dom, dom_share = classify_text_lang(full_text), 1.0
+    asr_lang = dom if dom in ("zh", "en", "ja") else "auto"
+
+    anomalous = [l for l in langs if l != dom]
+    lang_suspect = dom_share < 0.7 and len(langs) >= 4
 
     repeat_loop = False
     plain = re.sub(r"\[\d+:\d+\]\s*", "", full_text)
@@ -461,8 +503,8 @@ def transcribe_local(audio_media: Path):
         probe = plain[:10]
         if plain.count(probe) >= 5:
             repeat_loop = True
-    low_speech = (chars_per_min < 15) or repeat_loop or len(full_text) < 20
-    return full_text, low_speech, dur_s, decode_s, round(chars_per_min, 1)
+    low_speech = (chars_per_min < 12) or repeat_loop or len(full_text) < 20
+    return full_text, low_speech, dur_s, decode_s, round(chars_per_min, 1), asr_lang, lang_suspect, len(anomalous)
 
 
 def download_dash_audio(client: BiliClient, bvid, cid, page_num, workdir: Path):
@@ -492,27 +534,30 @@ def make_contact_sheet(mp4_path: Path, duration_s: float, out_jpg: Path):
     return out_jpg if out_jpg.exists() and out_jpg.stat().st_size > 0 else None
 
 
-def run_simple(client: BiliClient, bvid, pnum, run_dir: Path):
+def run_simple(client: BiliClient, bvid, pnum, run_dir: Path, lang_hint=None):
     view, meta_warn = get_view(client, bvid)
     pages = view.get("pages") or [{"cid": view["cid"], "page": 1, "part": "", "duration": view.get("duration", 0)}]
     target_page = pnum if pnum and 1 <= pnum <= len(pages) else (pages[0].get("page", 1) if pnum is None else 1)
     pg = next((p for p in pages if p.get("page") == target_page), pages[0])
     cid = pg["cid"]
 
-    sub_text, sub_type = fetch_subtitles(client, bvid, cid)
+    sub_text, sub_type, avail_subs = fetch_subtitles(client, bvid, cid, prefer_lang=lang_hint)
     text_path = run_dir / "transcript.txt"
     contact_sheet = None
     low_speech = False
+    lang_suspect = False
+    anom_count = 0
 
     if sub_text and len(sub_text) >= 10:
         text_path.write_text(sub_text, encoding="utf-8")
         source = "subtitle"
+        asr_lang = sub_type
         chars = len(sub_text)
         extra_note = ""
     else:
         log("无可用匿名字幕，走本地免费语音转写")
         audio_media = download_dash_audio(client, bvid, cid, pg.get("page", 1), run_dir)
-        asr_text, low_speech, dur_s, decode_s, cpm = transcribe_local(audio_media)
+        asr_text, low_speech, dur_s, decode_s, cpm, asr_lang, lang_suspect, anom_count = transcribe_local(audio_media)
         source = "asr"
         text_path.write_text(asr_text if asr_text else "(未识别到清晰人声)", encoding="utf-8")
         chars = len(asr_text)
@@ -529,6 +574,10 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path):
                 contact_sheet = str(cs) if cs else None
 
     notes = []
+    if avail_subs:
+        notes.append(f"该视频官方字幕轨有: {','.join(avail_subs)}")
+    if lang_suspect:
+        notes.append(f"提示：识别文字中约 {anom_count} 个时间段与主导语种（{asr_lang}）不一致，可能是个别片段自动语种识别串台或背景音干扰，遇到对应处语句不通请如实说明存在识别噪声，不要硬编意思")
     if meta_warn:
         notes.append(meta_warn)
     if extra_note:
@@ -539,7 +588,8 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path):
         notes.append(f"该视频共 {len(pages)} 个分P，本次为第 {pg.get('page', target_page)} 分P（其他分P可带 ?p= 序号发链接）。")
 
     next_guide = (
-        "用read_file读取text_path并基于真实内容总结，注明来源（subtitle=官方字幕，asr=本地语音转写可能有个别错字）；"
+        f"用read_file读取text_path完整文字稿（本次语种/字幕类型为 {asr_lang}）。无论文字稿是中文、英文还是日文，你都必须完整读懂，"
+        "默认用中文大白话向用户总结内容（用户明确要求保留外文原文或逐句翻译时才照做），严禁以‘英文/日文看不懂’为借口拒绝或只给标题概括。注明来源（subtitle=官方字幕，asr=本地语音转写可能有个别错字）；"
         "若contact_sheet非空则用read_file一并查看该图。low_speech=true时须明确说明主要靠画面拼图判断、没听清解说，禁止装懂。"
     )
     return {
@@ -555,6 +605,7 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path):
         "chars": chars,
         "low_speech": low_speech,
         "contact_sheet": contact_sheet,
+        "asr_lang": asr_lang,
         "note": "；".join(notes),
         "next": next_guide,
     }
@@ -698,7 +749,8 @@ def main():
 
     is_full = decide_full(args.input, args.full)
     log(f"模式判定结果: {'full' if is_full else 'simple'}")
-    result = run_full(client, bvid, pnum, run_dir) if is_full else run_simple(client, bvid, pnum, run_dir)
+    lang_hint = detect_lang_hint(args.input)
+    result = run_full(client, bvid, pnum, run_dir) if is_full else run_simple(client, bvid, pnum, run_dir, lang_hint)
     print(json.dumps(result, ensure_ascii=False))
 
 

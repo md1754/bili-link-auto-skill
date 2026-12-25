@@ -446,8 +446,11 @@ def classify_text_lang(txt):
 
 def transcribe_local(audio_media: Path):
     sherpa_onnx = ensure_asr_env()
+    # 统一做人声增强+去噪音：保留人声频段(110-3800Hz)、FFT降噪压背景杂音、动态音量拉平弱人声，再送本地识别
     r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(audio_media), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
+        ["ffmpeg", "-v", "error", "-i", str(audio_media), "-vn", "-af",
+         "highpass=f=110,lowpass=f=3800,afftdn=nr=14:nf=-28,dynaudnorm=f=200:g=12:m=8",
+         "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
         capture_output=True, timeout=180,
     )
     if r.returncode != 0 or len(r.stdout) < 16000:
@@ -577,7 +580,7 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path, lang_hint=None):
     if avail_subs:
         notes.append(f"该视频官方字幕轨有: {','.join(avail_subs)}")
     if lang_suspect:
-        notes.append(f"提示：识别文字中约 {anom_count} 个时间段与主导语种（{asr_lang}）不一致，可能是个别片段自动语种识别串台或背景音干扰，遇到对应处语句不通请如实说明存在识别噪声，不要硬编意思")
+        notes.append(f"提示：识别文字中约 {anom_count} 个时间段与主导语种（{asr_lang}）不一致，可能是个别片段自动语种识别串台或背景音干扰，遇到对应处语句不通请如实说明存在噪声，不要硬编意思")
     if meta_warn:
         notes.append(meta_warn)
     if extra_note:

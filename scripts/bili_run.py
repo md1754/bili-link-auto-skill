@@ -34,6 +34,23 @@ CACHE_DIR = Path("/tmp/bili_cache")
 ASR_DEPS = CACHE_DIR / "asr_deps"
 ASR_MODEL = CACHE_DIR / "sensevoice_model"
 RUNS_DIR = CACHE_DIR / "runs"
+ASSET_DIR = Path(__file__).resolve().parent.parent / "assets"
+VAD_MODEL = ASSET_DIR / "silero_vad.onnx"
+DENOISE_MODEL = ASSET_DIR / "dpdfnet_baseline.onnx"
+SPECIAL_MODELS = {
+    "ja": {
+        "repo": "csukuangfj2/sherpa-onnx-moonshine-base-ja-quantized-2026-02-27",
+        "dirname": "moonshine_ja",
+        "files": {"encoder_model.ort": 31326816, "decoder_model_merged.ort": 109424424, "tokens.txt": 549350},
+    },
+    "en": {
+        "repo": "csukuangfj/sherpa-onnx-moonshine-base-en-int8",
+        "dirname": "moonshine_en",
+        "files": {"preprocess.onnx": 14077290, "encode.int8.onnx": 50311494,
+                  "uncached_decode.int8.onnx": 122120451, "cached_decode.int8.onnx": 99983837,
+                  "tokens.txt": 436688},
+    },
+}
 
 MIXIN_TAB = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -381,7 +398,7 @@ def ensure_asr_env():
                     blobs = [f for f in files if f.get("Type") == "blob"]
                     zips = [f for f in blobs if f["Path"].endswith(".zip")]
                     if zips:
-                        work_zip = CACHE_DIR / "model_dl.zip"
+                        zpath = work_zip = CACHE_DIR / "model_dl.zip"
                         _ms_download_file(repo, zips[0]["Path"], work_zip)
                         with zipfile.ZipFile(work_zip) as z:
                             for member in z.namelist():
@@ -420,6 +437,66 @@ def ensure_asr_env():
     return sherpa_onnx
 
 
+def _hf_download_file(repo, filename, dest: Path, expected_size):
+    """专用语言模型按需下载；优先国内镜像，失败退 Hugging Face。"""
+    last_err = None
+    for host in ("https://hf-mirror.com", "https://huggingface.co"):
+        try:
+            url = f"{host}/{repo}/resolve/main/{urllib.parse.quote(filename)}"
+            with requests.get(url, stream=True, timeout=(15, 180)) as r:
+                if r.status_code != 200:
+                    raise RuntimeError(f"HTTP {r.status_code}")
+                tmp = dest.with_suffix(dest.suffix + ".part")
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(1024 * 512):
+                        if chunk:
+                            f.write(chunk)
+            if not tmp.exists() or tmp.stat().st_size != expected_size:
+                raise RuntimeError(f"大小不符 {tmp.stat().st_size if tmp.exists() else 0} != {expected_size}")
+            os.replace(tmp, dest)
+            return
+        except Exception as e:
+            last_err = str(e)
+            log(f"专用模型下载换源 {host} {filename}: {last_err}")
+            dest.with_suffix(dest.suffix + ".part").unlink(missing_ok=True)
+    raise RuntimeError(f"专用模型 {filename} 两个下载源均失败: {last_err}")
+
+
+def ensure_special_recognizer(sherpa_onnx, lang):
+    """英/日各自的小专用模型只在需要时下载；中文继续用 SenseVoice。"""
+    meta = SPECIAL_MODELS[lang]
+    model_dir = CACHE_DIR / meta["dirname"]
+    model_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = open(CACHE_DIR / "asr_setup.lock", "w")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        missing = [f for f, size in meta["files"].items()
+                   if not (model_dir / f).exists() or (model_dir / f).stat().st_size != size]
+        if missing:
+            log(f"首次准备 {lang} 专用识别模型 {len(missing)} 个文件（只下载，不走会员额度）...")
+            for filename in missing:
+                _hf_download_file(meta["repo"], filename, model_dir / filename, meta["files"][filename])
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
+        except Exception:
+            pass
+    if lang == "ja":
+        return sherpa_onnx.OfflineRecognizer.from_moonshine_v2(
+            encoder=str(model_dir / "encoder_model.ort"),
+            decoder=str(model_dir / "decoder_model_merged.ort"),
+            tokens=str(model_dir / "tokens.txt"), num_threads=2,
+        )
+    return sherpa_onnx.OfflineRecognizer.from_moonshine(
+        preprocessor=str(model_dir / "preprocess.onnx"),
+        encoder=str(model_dir / "encode.int8.onnx"),
+        uncached_decoder=str(model_dir / "uncached_decode.int8.onnx"),
+        cached_decoder=str(model_dir / "cached_decode.int8.onnx"),
+        tokens=str(model_dir / "tokens.txt"), num_threads=2,
+    )
+
+
 def detect_lang_hint(text: str):
     low = text.lower()
     if re.search(r"日语|日文|日本话|\bjapanese\b", low):
@@ -444,70 +521,325 @@ def classify_text_lang(txt):
     return "other"
 
 
-def transcribe_local(audio_media: Path):
+def _noise_profile(pcm):
+    """用短时音量估计底噪；干净语音不降噪，避免把清晰发音一起洗掉。"""
+    frame = 3200
+    n = (len(pcm) // frame) * frame
+    if n < frame:
+        return 0.0, 0.0, False
+    frames = pcm[:n].reshape(-1, frame)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    floor = float(np.percentile(rms, 20))
+    speech = float(np.percentile(rms, 90))
+    snr = 20.0 * math.log10((speech + 1e-8) / (floor + 1e-8))
+    noisy = (snr < 18.0 and floor > 0.0015) or floor > 0.02
+    return floor, snr, noisy
+
+
+def _denoise_pcm(sherpa_onnx, pcm, attenuation=12):
+    if not DENOISE_MODEL.exists():
+        raise RuntimeError(f"技能内置去噪模型缺失: {DENOISE_MODEL}")
+    cfg = sherpa_onnx.OfflineSpeechDenoiserConfig()
+    cfg.model.dpdfnet = sherpa_onnx.OfflineSpeechDenoiserDpdfNetModelConfig(
+        model=str(DENOISE_MODEL), attenuation_limit_db=attenuation,
+    )
+    cfg.model.num_threads = 2
+    denoiser = sherpa_onnx.OfflineSpeechDenoiser(cfg)
+    out = denoiser.run(pcm, 16000)
+    return np.asarray(out.samples, dtype=np.float32)
+
+
+def _split_long_at_quiet(pcm, start, end, max_samples=26 * 16000):
+    """连续说太久时，在 15～23 秒范围内找最安静的 0.18 秒切，不拦腰砍词。"""
+    if end - start <= max_samples:
+        return [(start, end)]
+    out = []
+    while end - start > max_samples:
+        lo, hi = start + 15 * 16000, start + 23 * 16000
+        win = int(0.18 * 16000)
+        best, best_rms = lo, float("inf")
+        for p in range(lo, max(lo + 1, hi - win), 1600):
+            rms = float(np.sqrt(np.mean(pcm[p:p + win] ** 2)))
+            if rms < best_rms:
+                best_rms, best = rms, p + win // 2
+        out.append((start, best))
+        start = best
+    out.append((start, end))
+    return out
+
+
+def _vad_segments(sherpa_onnx, pcm):
+    """Silero 检测人声，在停顿处切成最多约 26 秒的块；短停顿保留作上下文。"""
+    if not VAD_MODEL.exists():
+        raise RuntimeError(f"技能内置人声检测模型缺失: {VAD_MODEL}")
+    cfg = sherpa_onnx.VadModelConfig()
+    cfg.silero_vad = sherpa_onnx.SileroVadModelConfig(
+        model=str(VAD_MODEL), threshold=0.35, min_silence_duration=0.4,
+        min_speech_duration=0.12, max_speech_duration=22, window_size=512,
+    )
+    cfg.sample_rate = 16000
+    cfg.num_threads = 1
+    vad = sherpa_onnx.VadModel.create(cfg)
+    mask = []
+    for i in range(0, len(pcm), 512):
+        w = pcm[i:i + 512]
+        if len(w) < 512:
+            w = np.pad(w, (0, 512 - len(w)))
+        mask.append(vad.is_speech(w))
+
+    runs = []
+    start = None
+    for i, on in enumerate(mask + [False]):
+        if on and start is None:
+            start = i * 512
+        elif not on and start is not None:
+            end = min(i * 512, len(pcm))
+            if end - start >= int(0.12 * 16000):
+                runs.append([max(0, start - 5600), min(len(pcm), end + 6400)])
+            start = None
+    if not runs:
+        return []
+
+    packed = []
+    cur = runs[0]
+    for r in runs[1:]:
+        if r[0] - cur[1] <= 4 * 16000 and r[1] - cur[0] <= 26 * 16000:
+            cur = [cur[0], r[1]]
+        else:
+            packed.append(cur)
+            cur = r
+    packed.append(cur)
+    out = []
+    for a, b in packed:
+        out.extend(_split_long_at_quiet(pcm, a, b))
+    return out
+
+
+def _has_repeat_loop(txt):
+    s = re.sub(r"\s+", "", txt)
+    if len(s) < 24:
+        return False
+    if re.search(r"(.)\1{11,}", s):
+        return True
+    for n in (4, 6, 8, 12):
+        for i in range(min(24, max(0, len(s) - n))):
+            token = s[i:i + n]
+            count = s.count(token)
+            if count >= 5 and count * n >= len(s) * 0.45:
+                return True
+    return False
+
+
+def _normalize_asr_text(txt):
+    txt = re.sub(r"\s+", " ", (txt or "")).strip()
+    old = None
+    while old != txt:
+        old = txt
+        txt = re.sub(r"(?<=[\u3040-\u30ff\u4e00-\u9fff])\s+(?=[\u3040-\u30ff\u4e00-\u9fff])", "", txt)
+    txt = re.sub(r"\s+([，。！？、；：,.!?;:])", r"\1", txt)
+    return txt.strip()
+
+
+def _lang_mismatch(txt, dom):
+    kana = len(re.findall(r"[\u3040-\u30ff]", txt))
+    han = len(re.findall(r"[\u4e00-\u9fff]", txt))
+    lat = len(re.findall(r"[A-Za-z]", txt))
+    if dom == "ja":
+        return lat >= 20 and lat > kana * 3 and kana < 4
+    if dom == "zh":
+        return kana >= 8 and kana * 2 >= han
+    if dom == "en":
+        return (kana >= 6 or han >= 12) and lat < 12
+    return False
+
+
+def _engine_script_suspect(txt, engine):
+    kana = len(re.findall(r"[\u3040-\u30ff]", txt))
+    han = len(re.findall(r"[\u4e00-\u9fff]", txt))
+    lat = len(re.findall(r"[A-Za-z]", txt))
+    if engine == "en":
+        return kana >= 4 or han >= 8
+    if engine == "ja":
+        return lat >= 24 and kana < 4
+    return False
+
+
+def _transcribe_one(rec, pcm, start, end, sense_voice=False):
+    seg = pcm[start:end]
+    if sense_voice:
+        seg = np.concatenate([
+            np.zeros(1280, dtype=np.float32), seg, np.zeros(1280, dtype=np.float32),
+        ])
+    st = rec.create_stream()
+    st.accept_waveform(16000, seg)
+    rec.decode_stream(st)
+    return _normalize_asr_text(st.result.text)
+
+
+def _dominant_language(texts, lang_hint=None):
+    scores = {}
+    for txt in texts:
+        lang = classify_text_lang(txt)
+        if lang in ("zh", "en", "ja"):
+            scores[lang] = scores.get(lang, 0) + max(1, len(re.sub(r"\s", "", txt)))
+    if lang_hint in ("zh", "en", "ja"):
+        total = sum(scores.values())
+        return lang_hint, (scores.get(lang_hint, 0) / total if total else 1.0)
+    if not scores:
+        return "auto", 1.0
+    dom = max(scores, key=scores.get)
+    return dom, scores[dom] / sum(scores.values())
+
+
+def transcribe_local(audio_media: Path, lang_hint=None):
     sherpa_onnx = ensure_asr_env()
-    # 统一做人声增强+去噪音：保留人声频段(110-3800Hz)、FFT降噪压背景杂音、动态音量拉平弱人声，再送本地识别
     r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(audio_media), "-vn", "-af",
-         "highpass=f=110,lowpass=f=3800,afftdn=nr=14:nf=-28,dynaudnorm=f=200:g=12:m=8",
+        ["ffmpeg", "-v", "error", "-i", str(audio_media), "-vn",
          "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
         capture_output=True, timeout=180,
     )
     if r.returncode != 0 or len(r.stdout) < 16000:
         raise RuntimeError("音频解码失败或时长过短")
-    pcm = np.frombuffer(r.stdout, dtype=np.float32).copy()
-    dur_s = len(pcm) / 16000.0
+    raw = np.frombuffer(r.stdout, dtype=np.float32).copy()
+    dur_s = len(raw) / 16000.0
+    noise_floor, snr_db, noisy = _noise_profile(raw)
 
-    rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model=str(ASR_MODEL / "model.int8.onnx"),
-        tokens=str(ASR_MODEL / "tokens.txt"),
-        num_threads=2,
-        language="auto",
-        use_itn=True,
+    sense_rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=str(ASR_MODEL / "model.int8.onnx"), tokens=str(ASR_MODEL / "tokens.txt"),
+        num_threads=2, language="auto", use_itn=True,
     )
     t0 = time.time()
-    chunk_samples = 25 * 16000
+    denoise_s = 0.0
+    enhanced = None
+    primary = raw
+    if noisy:
+        td = time.time()
+        enhanced = _denoise_pcm(sherpa_onnx, raw, 12)
+        denoise_s += time.time() - td
+        primary = enhanced
+    segments = _vad_segments(sherpa_onnx, primary)
+    if not segments and float(np.sqrt(np.mean(raw * raw))) > 0.001:
+        segments = [(a, min(a + 25 * 16000, len(raw))) for a in range(0, len(raw), 25 * 16000)]
+
+    ta = time.time()
+    probe_cache = {}
+
+    def probe_lang(i):
+        if i not in probe_cache:
+            a, b = segments[i]
+            probe_cache[i] = _transcribe_one(
+                sense_rec, primary, a, min(b, a + 6 * 16000), sense_voice=True,
+            )
+        return probe_cache[i]
+
+    first_text = ""
+    for i in range(min(3, len(segments))):
+        first_text = probe_lang(i)
+        if len(first_text) >= 8:
+            break
+    default_lang = lang_hint if lang_hint in ("zh", "en", "ja") else classify_text_lang(first_text)
+    recs = {"sensevoice": sense_rec}
+    texts = []
+    wanted_langs = []
+    used_engines = []
+    engine_counts = {}
+    for i, (a, b) in enumerate(segments):
+        if lang_hint in ("zh", "en", "ja"):
+            wanted = lang_hint
+        else:
+            pt = probe_lang(i)
+            pl = classify_text_lang(pt)
+            wanted = pl if pl in ("zh", "en", "ja") and len(pt) >= 4 else default_lang
+            if default_lang == "ja" and pl == "zh" and re.search(r"[\u3040-\u30ff]", pt):
+                wanted = "ja"
+        if wanted in SPECIAL_MODELS:
+            if wanted not in recs:
+                try:
+                    recs[wanted] = ensure_special_recognizer(sherpa_onnx, wanted)
+                except Exception as e:
+                    log(f"{wanted} 专用模型不可用，该段回退 SenseVoice: {e}")
+                    recs[wanted] = sense_rec
+            rec = recs[wanted]
+            engine = wanted if rec is not sense_rec else "sensevoice"
+        else:
+            rec = sense_rec
+            engine = "sensevoice"
+        texts.append(_transcribe_one(rec, primary, a, b, sense_voice=(rec is sense_rec)))
+        wanted_langs.append(wanted)
+        used_engines.append(engine)
+        engine_counts[engine] = engine_counts.get(engine, 0) + 1
+    rec = sense_rec
+    asr_s = time.time() - ta
+    dom, dom_share = _dominant_language(texts, lang_hint)
+
+    retries = 0
+    strong = None
+    for i, (a, b) in enumerate(segments):
+        old = texts[i]
+        script_suspect = _engine_script_suspect(old, used_engines[i])
+        need = ((not old and b - a > 8000) or _has_repeat_loop(old) or script_suspect or
+                (_lang_mismatch(old, dom) and wanted_langs[i] == dom))
+        if not need:
+            continue
+        if script_suspect:
+            sense_txt = _transcribe_one(sense_rec, primary, a, b, sense_voice=True)
+            if sense_txt and not _has_repeat_loop(sense_txt):
+                texts[i] = sense_txt
+                retries += 1
+                continue
+        if enhanced is None:
+            td = time.time()
+            enhanced = _denoise_pcm(sherpa_onnx, raw, 12)
+            denoise_s += time.time() - td
+        candidates = [old]
+        if rec is not sense_rec:
+            candidates.append(_transcribe_one(sense_rec, primary, a, b, sense_voice=True))
+        if primary is not raw:
+            candidates.append(_transcribe_one(rec, raw, a, b, sense_voice=(rec is sense_rec)))
+        candidates.append(_transcribe_one(rec, enhanced, a, b, sense_voice=(rec is sense_rec)))
+
+        def score(txt):
+            value = 0.0
+            value += 3.0 if txt else -8.0
+            value += -10.0 if _has_repeat_loop(txt) else 4.0
+            value += -8.0 if _lang_mismatch(txt, dom) else 4.0
+            value += min(len(txt), 120) / 240.0
+            return value
+
+        best = max(candidates, key=score)
+        if score(best) < 7.0:
+            if strong is None:
+                td = time.time()
+                strong = _denoise_pcm(sherpa_onnx, raw, 0)
+                denoise_s += time.time() - td
+            strong_txt = _transcribe_one(rec, strong, a, b)
+            if score(strong_txt) > score(best):
+                best = strong_txt
+        texts[i] = best
+        retries += 1
+
+    dom, dom_share = _dominant_language(texts, lang_hint)
     blocks = []
-    chunk_langs = []
-    for start in range(0, len(pcm), chunk_samples):
-        seg = pcm[start:start + chunk_samples]
-        if len(seg) < 8000:
-            continue
-        rms = float(np.sqrt(np.mean(seg * seg)))
-        if rms < 0.0008:
-            continue
-        st = rec.create_stream()
-        st.accept_waveform(16000, seg)
-        rec.decode_stream(st)
-        txt = (st.result.text or "").strip()
+    for (a, b), txt in zip(segments, texts):
         if txt:
-            sec = int(start / 16000)
+            sec = int(a / 16000)
             blocks.append(f"[{sec//60:02d}:{sec%60:02d}] {txt}")
-            chunk_langs.append(classify_text_lang(txt))
-    decode_s = time.time() - t0
     full_text = "\n".join(blocks).strip()
     clean_chars = len(re.sub(r"\s|\[.*?\]", "", full_text))
     chars_per_min = clean_chars / max(dur_s / 60.0, 0.2)
-
-    langs = [l for l in chunk_langs if l != "other"]
-    if langs:
-        dom = max(set(langs), key=langs.count)
-        dom_share = langs.count(dom) / len(langs)
-    else:
-        dom, dom_share = classify_text_lang(full_text), 1.0
-    asr_lang = dom if dom in ("zh", "en", "ja") else "auto"
-
-    anomalous = [l for l in langs if l != dom]
-    lang_suspect = dom_share < 0.7 and len(langs) >= 4
-
-    repeat_loop = False
+    anomalous = [t for t in texts if _lang_mismatch(t, dom)]
+    lang_suspect = len(anomalous) >= 2 and dom_share < 0.8
     plain = re.sub(r"\[\d+:\d+\]\s*", "", full_text)
-    if len(plain) >= 40:
-        probe = plain[:10]
-        if plain.count(probe) >= 5:
-            repeat_loop = True
+    repeat_loop = _has_repeat_loop(plain)
     low_speech = (chars_per_min < 12) or repeat_loop or len(full_text) < 20
-    return full_text, low_speech, dur_s, decode_s, round(chars_per_min, 1), asr_lang, lang_suspect, len(anomalous)
+    stats = {
+        "noise": "noisy+dpdfnet" if noisy else "clean-or-light",
+        "noise_floor": round(noise_floor, 5), "snr_db": round(snr_db, 1),
+        "vad_segments": len(segments), "retries": retries, "engines": engine_counts,
+        "denoise_s": round(denoise_s, 2), "asr_s": round(asr_s, 2),
+        "processing_s": round(time.time() - t0, 2),
+    }
+    return full_text, low_speech, dur_s, stats["processing_s"], round(chars_per_min, 1), dom, lang_suspect, len(anomalous), stats
 
 
 def download_dash_audio(client: BiliClient, bvid, cid, page_num, workdir: Path):
@@ -543,6 +875,7 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path, lang_hint=None):
     target_page = pnum if pnum and 1 <= pnum <= len(pages) else (pages[0].get("page", 1) if pnum is None else 1)
     pg = next((p for p in pages if p.get("page") == target_page), pages[0])
     cid = pg["cid"]
+    ref_url = f"https://www.bilibili.com/video/{bvid}?p={pg.get('page', 1)}"
 
     sub_text, sub_type, avail_subs = fetch_subtitles(client, bvid, cid, prefer_lang=lang_hint)
     text_path = run_dir / "transcript.txt"
@@ -550,9 +883,10 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path, lang_hint=None):
     low_speech = False
     lang_suspect = False
     anom_count = 0
+    asr_stats = {}
 
     if sub_text and len(sub_text) >= 10:
-        text_path.write_text(sub_text, encoding="utf-8")
+        body_text = sub_text
         source = "subtitle"
         asr_lang = sub_type
         chars = len(sub_text)
@@ -560,12 +894,16 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path, lang_hint=None):
     else:
         log("无可用匿名字幕，走本地免费语音转写")
         audio_media = download_dash_audio(client, bvid, cid, pg.get("page", 1), run_dir)
-        asr_text, low_speech, dur_s, decode_s, cpm, asr_lang, lang_suspect, anom_count = transcribe_local(audio_media)
+        asr_text, low_speech, dur_s, decode_s, cpm, asr_lang, lang_suspect, anom_count, asr_stats = transcribe_local(audio_media, lang_hint)
         source = "asr"
-        text_path.write_text(asr_text if asr_text else "(未识别到清晰人声)", encoding="utf-8")
+        body_text = asr_text if asr_text else "(未识别到清晰人声)"
         chars = len(asr_text)
-        log(f"本地转写完成: {dur_s:.0f}s 音频耗时 {decode_s:.1f}s, 字数 {chars}, 字/分钟 {cpm}")
-        extra_note = f"语音转写耗时 {decode_s:.1f} 秒。"
+        log(f"本地转写完成: {dur_s:.0f}s 音频处理 {decode_s:.1f}s, 字数 {chars}, 字/分钟 {cpm}, 统计 {asr_stats}")
+        extra_note = (
+            f"本地处理总耗时 {decode_s:.1f} 秒（识别 {asr_stats.get('asr_s', 0)} 秒、"
+            f"去噪 {asr_stats.get('denoise_s', 0)} 秒、人声分段 {asr_stats.get('vad_segments', 0)} 段、"
+            f"异常重听 {asr_stats.get('retries', 0)} 段；底噪模式 {asr_stats.get('noise', '')}）。"
+        )
         if low_speech:
             mp4_path = None
             try:
@@ -576,11 +914,20 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path, lang_hint=None):
                 cs = make_contact_sheet(mp4_path, ffprobe_duration(mp4_path) or mp4_dur, run_dir / "contact_sheet.jpg")
                 contact_sheet = str(cs) if cs else None
 
+    desc = re.sub(r"\s+", " ", view.get("desc") or "").strip()[:1000]
+    context_header = (
+        f"【视频标题】{view.get('title') or bvid}\n"
+        f"【UP主】{(view.get('owner') or {}).get('name', '')}\n"
+        f"【视频简介】{desc or '(无)'}\n"
+        "【转写正文】\n"
+    )
+    text_path.write_text(context_header + body_text, encoding="utf-8")
+
     notes = []
     if avail_subs:
         notes.append(f"该视频官方字幕轨有: {','.join(avail_subs)}")
     if lang_suspect:
-        notes.append(f"提示：识别文字中约 {anom_count} 个时间段与主导语种（{asr_lang}）不一致，可能是个别片段自动语种识别串台或背景音干扰，遇到对应处语句不通请如实说明存在噪声，不要硬编意思")
+        notes.append(f"提示：识别文字中约 {anom_count} 个时间段与主导语种（{asr_lang}）不一致，可能是个别片段自动语种识别串台或背景音干扰，遇到对应处语句不通请如实说明存在识别噪声，不要硬编意思")
     if meta_warn:
         notes.append(meta_warn)
     if extra_note:
@@ -593,6 +940,7 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path, lang_hint=None):
     next_guide = (
         f"用read_file读取text_path完整文字稿（本次语种/字幕类型为 {asr_lang}）。无论文字稿是中文、英文还是日文，你都必须完整读懂，"
         "默认用中文大白话向用户总结内容（用户明确要求保留外文原文或逐句翻译时才照做），严禁以‘英文/日文看不懂’为借口拒绝或只给标题概括。注明来源（subtitle=官方字幕，asr=本地语音转写可能有个别错字）；"
+        "稿子开头的标题/简介只用于核对专名和有明显上下文依据的同音错字，没把握就保留不确定，不得借纠错编造视频没有的内容；"
         "若contact_sheet非空则用read_file一并查看该图。low_speech=true时须明确说明主要靠画面拼图判断、没听清解说，禁止装懂。"
     )
     return {
@@ -609,6 +957,7 @@ def run_simple(client: BiliClient, bvid, pnum, run_dir: Path, lang_hint=None):
         "low_speech": low_speech,
         "contact_sheet": contact_sheet,
         "asr_lang": asr_lang,
+        "asr_stats": asr_stats,
         "note": "；".join(notes),
         "next": next_guide,
     }
@@ -709,7 +1058,7 @@ def run_full(client: BiliClient, bvid, pnum, run_dir: Path):
         "mode": "full",
         "bvid": bvid,
         "title": manifest["title"],
-        "chunk_count": len(all_chunks),
+        "chunk_count": manifest["chunk_count"],
         "total_duration_s": manifest["total_duration_s"],
         "expected_duration_s": manifest["expected_duration_s"],
         "manifest_path": str(mpath),

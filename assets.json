@@ -1,0 +1,14 @@
+{
+  "silero_vad.onnx": {
+    "path_in_skill": "assets/silero_vad.onnx",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+    "size": 643854,
+    "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+  },
+  "dpdfnet_baseline.onnx": {
+    "path_in_skill": "assets/dpdfnet_baseline.onnx",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/dpdfnet_baseline.onnx",
+    "size": 8791035,
+    "sha256": "debaf0e8893479fca91b8b4c1eae8db195aa8980ccc9012f5809fde2b738151a"
+  }
+}
